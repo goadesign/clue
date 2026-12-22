@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -226,12 +225,23 @@ func (w *responseCapture) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// Flush implements the http.Flusher interface if the underlying response
-// writer supports it.
+// Unwrap returns the wrapped response writer so http.ResponseController can
+// reach optional interfaces such as deadlines and EnableFullDuplex.
+func (w *responseCapture) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// FlushError flushes buffered response data via http.ResponseController so
+// flushing works through wrapped response writers and propagates flush errors.
+func (w *responseCapture) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Flush implements the http.Flusher interface by delegating to FlushError so
+// direct http.Flusher callers follow the same http.ResponseController dispatch
+// order (FlushError, Flusher, then Unwrap).
 func (w *responseCapture) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	w.FlushError() //nolint:errcheck // http.Flusher.Flush cannot return an error
 }
 
 // Push implements the http.Pusher interface if the underlying response
@@ -243,12 +253,10 @@ func (w *responseCapture) Push(target string, opts *http.PushOptions) error {
 	return errors.New("push not supported")
 }
 
-// Hijack supports the http.Hijacker interface.
+// Hijack supports the http.Hijacker interface, unwrapping nested response
+// writers via http.ResponseController.
 func (w *responseCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, fmt.Errorf("response writer does not support hijacking: %T", w.ResponseWriter)
+	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
 // from returns the client address from the request.
