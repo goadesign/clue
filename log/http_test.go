@@ -1,9 +1,12 @@
 package log
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	goa "goa.design/goa/v3/pkg"
 )
 
@@ -210,10 +214,254 @@ func TestWithRequestLogFunc(t *testing.T) {
 	assert.Empty(t, buf.String())
 }
 
-type errorClient struct {
-	err error
+func TestHTTPResponseController(t *testing.T) {
+	flushErrSentinel := errors.New("flush failed")
+	deadline := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+	t.Run("flush through unwrap wrapper", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		outer := &unwrapOnlyResponseWriter{ResponseWriter: rec}
+		var flushErr error
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, err := w.Write([]byte("data: hello\n\n"))
+			require.NoError(t, err)
+			flushErr = http.NewResponseController(w).Flush()
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(outer, httptest.NewRequest(http.MethodGet, "/events", nil))
+
+		assert.NoError(t, flushErr)
+		assert.True(t, rec.Flushed)
+		assert.Equal(t, "data: hello\n\n", rec.Body.String())
+		assert.Contains(t, logs.String(), `"http.status":200`)
+		assert.Contains(t, logs.String(), `"http.bytes":13`)
+	})
+
+	t.Run("flush propagates FlushError", func(t *testing.T) {
+		inner := &flushErrorResponseWriter{
+			plainResponseWriter: newPlainResponseWriter(),
+			err:                 flushErrSentinel,
+		}
+		var flushErr error
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			flushErr = http.NewResponseController(w).Flush()
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(inner, httptest.NewRequest(http.MethodGet, "/events", nil))
+
+		assert.ErrorIs(t, flushErr, flushErrSentinel)
+	})
+
+	t.Run("flush unsupported", func(t *testing.T) {
+		inner := newPlainResponseWriter()
+		var flushErr error
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			flushErr = http.NewResponseController(w).Flush()
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(inner, httptest.NewRequest(http.MethodGet, "/events", nil))
+
+		assert.ErrorIs(t, flushErr, http.ErrNotSupported)
+	})
+
+	t.Run("direct Flusher through unwrap wrapper", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		outer := &unwrapOnlyResponseWriter{ResponseWriter: rec}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			flusher, ok := w.(http.Flusher)
+			require.True(t, ok)
+			flusher.Flush()
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(outer, httptest.NewRequest(http.MethodGet, "/events", nil))
+
+		assert.True(t, rec.Flushed)
+	})
+
+	t.Run("direct Flusher calls FlushError-only writer", func(t *testing.T) {
+		inner := &flushErrorResponseWriter{plainResponseWriter: newPlainResponseWriter()}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			flusher, ok := w.(http.Flusher)
+			require.True(t, ok)
+			flusher.Flush()
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(inner, httptest.NewRequest(http.MethodGet, "/events", nil))
+
+		assert.Equal(t, 1, inner.flushed)
+	})
+
+	t.Run("direct Flusher respects intermediate FlushError wrapper over Flusher", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		outer := &flushErrorUnwrapResponseWriter{ResponseWriter: rec}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			flusher, ok := w.(http.Flusher)
+			require.True(t, ok)
+			flusher.Flush()
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(outer, httptest.NewRequest(http.MethodGet, "/events", nil))
+
+		assert.Equal(t, 1, outer.flushed)
+		assert.False(t, rec.Flushed)
+	})
+
+	t.Run("write deadline via Unwrap", func(t *testing.T) {
+		inner := &deadlineResponseWriter{plainResponseWriter: newPlainResponseWriter()}
+		var deadlineErr error
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			deadlineErr = http.NewResponseController(w).SetWriteDeadline(deadline)
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(inner, httptest.NewRequest(http.MethodGet, "/events", nil))
+
+		assert.NoError(t, deadlineErr)
+		assert.Equal(t, deadline, inner.writeDeadline)
+	})
+
+	t.Run("hijack through unwrap wrapper", func(t *testing.T) {
+		inner := &hijackResponseWriter{plainResponseWriter: newPlainResponseWriter()}
+		outer := &unwrapOnlyResponseWriter{ResponseWriter: inner}
+		var (
+			directErr error
+			ctrlErr   error
+		)
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hijacker, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			_, _, directErr = hijacker.Hijack()
+			_, _, ctrlErr = http.NewResponseController(w).Hijack()
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(outer, httptest.NewRequest(http.MethodGet, "/ws", nil))
+
+		assert.NoError(t, directErr)
+		assert.NoError(t, ctrlErr)
+		assert.Equal(t, 2, inner.hijacked)
+	})
+
+	t.Run("hijack unsupported", func(t *testing.T) {
+		inner := newPlainResponseWriter()
+		var hijackErr error
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _, hijackErr = http.NewResponseController(w).Hijack()
+		})
+		var logs bytes.Buffer
+		ctx := Context(context.Background(), WithOutputs(Output{Writer: &logs, Format: FormatJSON}))
+
+		HTTP(ctx)(handler).ServeHTTP(inner, httptest.NewRequest(http.MethodGet, "/ws", nil))
+
+		assert.ErrorIs(t, hijackErr, http.ErrNotSupported)
+	})
 }
+
+type (
+	errorClient struct {
+		err error
+	}
+
+	// plainResponseWriter implements only http.ResponseWriter without optional
+	// flushing, hijacking, or deadline interfaces.
+	plainResponseWriter struct {
+		header http.Header
+		status int
+		body   bytes.Buffer
+	}
+
+	// unwrapOnlyResponseWriter simulates middleware that exposes optional
+	// response writer interfaces solely through Unwrap.
+	unwrapOnlyResponseWriter struct {
+		http.ResponseWriter
+	}
+
+	// flushErrorResponseWriter implements FlushError to verify dispatch and error propagation.
+	flushErrorResponseWriter struct {
+		*plainResponseWriter
+		flushed int
+		err     error
+	}
+
+	// flushErrorUnwrapResponseWriter simulates a buffering middleware that
+	// implements Go 1.20+ FlushError and Unwrap without legacy http.Flusher.
+	flushErrorUnwrapResponseWriter struct {
+		http.ResponseWriter
+		flushed int
+	}
+
+	// deadlineResponseWriter records SetWriteDeadline calls made via ResponseController.
+	deadlineResponseWriter struct {
+		*plainResponseWriter
+		writeDeadline time.Time
+	}
+
+	// hijackResponseWriter counts Hijack calls without opening a real socket.
+	hijackResponseWriter struct {
+		*plainResponseWriter
+		hijacked int
+	}
+)
 
 func (c *errorClient) RoundTrip(req *http.Request) (*http.Response, error) {
 	return nil, c.err
+}
+
+func newPlainResponseWriter() *plainResponseWriter {
+	return &plainResponseWriter{header: make(http.Header)}
+}
+
+func (w *plainResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *plainResponseWriter) Write(b []byte) (int, error) {
+	return w.body.Write(b)
+}
+
+func (w *plainResponseWriter) WriteHeader(code int) {
+	w.status = code
+}
+
+func (w *unwrapOnlyResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *flushErrorResponseWriter) FlushError() error {
+	w.flushed++
+	return w.err
+}
+
+func (w *flushErrorUnwrapResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *flushErrorUnwrapResponseWriter) FlushError() error {
+	w.flushed++
+	return nil
+}
+
+func (w *deadlineResponseWriter) SetWriteDeadline(d time.Time) error {
+	w.writeDeadline = d
+	return nil
+}
+
+func (w *hijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.hijacked++
+	return nil, nil, nil
 }
